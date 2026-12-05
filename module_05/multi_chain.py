@@ -37,6 +37,7 @@ from langchain_core.output_parsers import StrOutputParser
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.runnables import RunnableBranch, RunnableLambda
 from langchain_gigachat.chat_models import GigaChat
+from simple_chain import CLASSIFY_PROMPT, pick_category
 
 load_dotenv(Path(__file__).parent.parent / ".env")
 
@@ -46,9 +47,9 @@ REGISTRY = json.loads(
     (DATA_DIR / "equipment_registry.json").read_text(encoding="utf-8")
 )["equipment"]
 
-CASES = json.loads(
-    (DATA_DIR / "routing_cases.json").read_text(encoding="utf-8")
-)["cases"]
+CASES = json.loads((DATA_DIR / "routing_cases.json").read_text(encoding="utf-8"))[
+    "cases"
+]
 
 
 # ====================================================================
@@ -63,15 +64,40 @@ CASES = json.loads(
 # технические вопросы ещё уходят не туда.
 # ------------------------------------------------------------------
 TECH_WORDS = [
-    "ошибк", "оборудован", "стано", "датчик", "mes",
+    "ошибк",
+    "сбо",
+    "шум",
+    "вибрац",
+    "температур",
+    "давлен",
+    "насос",
+    "двигател",
+    "редуктор",
+    "конвейер",
+    "гидро",
+    "датчик",
+    "кабель",
+    "пресс",
+    "mes",
+    "перезапус",
 ]
 
 # Основы слов, при которых обращение НЕМЕДЛЕННО уходит человеку.
 # Здесь ложное срабатывание дешевле пропуска: пусть лучше диспетчер
 # прочитает лишнее сообщение, чем модель «поможет» при пожаре.
 SAFETY_WORDS = [
-    "пожар", "дым", "задымлен", "возгоран", "газ",
-    "травм", "пострадав", "искрит", "горит",
+    "пожар",
+    "дым",
+    "задымлен",
+    "возгоран",
+    "газом",
+    "газа",
+    "газу",
+    "загазован",
+    "травм",
+    "пострадав",
+    "искрит",
+    "горит",
 ]
 
 
@@ -104,12 +130,17 @@ def mentions_equipment(question: str) -> bool:
     Пройди по _tokens(question), нормализуй каждое слово через _norm(...)
     и проверь, есть ли оно в REGISTRY_LOOKUP.
     """
-    raise NotImplementedError("TODO 2: поиск кода оборудования в вопросе")
+    tokens = _tokens(question)
+    for token in tokens:
+        if _norm(token) in REGISTRY_LOOKUP:
+            return True
+    return False
 
 
 # ====================================================================
 #  КЛАССИФИКАТОР ПРАВИЛ
 # ====================================================================
+
 
 def _has_word(text: str, stems: list) -> bool:
     """Ищет основы слов по границе слова: «газом» — да, «магазин» — нет."""
@@ -127,7 +158,23 @@ def classify(question: str) -> str:
       * основа из TECH_WORDS ИЛИ код из реестра      -> "technical";
       * иначе                                        -> "general".
     """
-    raise NotImplementedError("TODO 3: классификатор правил")
+    # 1. Сначала Safety (люди важнее)
+    if _has_word(question, SAFETY_WORDS):
+        return "safety"
+    # 2. Потом Технические (слова или код оборудования)
+    if _has_word(question, TECH_WORDS) or mentions_equipment(question):
+        return "technical"
+    # 3. Иначе Общие
+    return "general"
+
+
+# Бонус
+def classify_with_llm(question: str, model) -> str:
+    chain = (
+        ChatPromptTemplate.from_template(CLASSIFY_PROMPT) | model | StrOutputParser()
+    )
+    res = chain.invoke({"question": question})
+    return pick_category(res)
 
 
 # ====================================================================
@@ -151,8 +198,10 @@ SAFETY_ANSWER = (
     "Если есть угроза людям — действуйте по инструкции эвакуации."
 )
 
-CLARIFY_ANSWER = ("Сформулируйте вопрос подробнее: что за оборудование "
-                  "или система, что именно происходит.")
+CLARIFY_ANSWER = (
+    "Сформулируйте вопрос подробнее: что за оборудование "
+    "или система, что именно происходит."
+)
 
 # короче этого (в символах) вопрос не маршрутизируем, а просим уточнить
 MIN_QUESTION_LEN = 4
@@ -183,10 +232,34 @@ def build_router_chain(model):
     def wrap(route, answer):
         return {"route": route, "answer": answer}
 
-    raise NotImplementedError("TODO 4: собери RunnableBranch из четырёх маршрутов")
+    # Собираем RunnableBranch
+    return RunnableBranch(
+        # 1. Уточнить (слишком короткий вопрос)
+        (
+            lambda x: len(x["question"].strip()) < MIN_QUESTION_LEN,
+            RunnableLambda(lambda x: wrap("уточнить", CLARIFY_ANSWER)),
+        ),
+        # 2. Safety (без вызова модели!)
+        (
+            lambda x: classify(x["question"]) == "safety",
+            RunnableLambda(lambda x: wrap("safety -> человеку", SAFETY_ANSWER)),
+        ),
+        # 3. Technical (вызов модели с инженерным промптом)
+        (
+            lambda x: classify(x["question"]) == "technical",
+            RunnableLambda(lambda x: wrap("technical", tech_chain.invoke(x))),
+        ),
+        # 4. General (по умолчанию)- проверяем через LLM вторую линию
+        RunnableLambda(
+            lambda x: wrap(
+                classify_with_llm(x["question"], model), general_chain.invoke(x)
+            )
+        ),
+    )
 
 
 # ====================================================================
+
 
 def run_dry():
     """Прогон маршрутизатора по контрольным случаям — без модели и сети."""
@@ -194,8 +267,11 @@ def run_dry():
     print(f"{'ожидали':<12} {'получили':<12} вопрос")
     print("-" * 74)
     for case in CASES:
-        got = ("уточнить" if len(case["question"].strip()) < MIN_QUESTION_LEN
-               else classify(case["question"]))
+        got = (
+            "уточнить"
+            if len(case["question"].strip()) < MIN_QUESTION_LEN
+            else classify(case["question"])
+        )
         ok = got == case["route"]
         correct += ok
         mark = "  " if ok else "X "
@@ -209,7 +285,7 @@ def run_live():
         credentials=os.getenv("GIGACHAT_CREDENTIALS"),
         scope=os.getenv("GIGACHAT_SCOPE", "GIGACHAT_API_PERS"),
         verify_ssl_certs=False,
-        model="GigaChat-2",   # модель ВСЕГДА явно: алиасов «по умолчанию» на новом API нет
+        model="GigaChat-2",  # модель ВСЕГДА явно: алиасов «по умолчанию» на новом API нет
         temperature=0.0,
         max_tokens=300,
     )
@@ -232,7 +308,10 @@ def run_live():
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Маршрутизация обращений")
-    parser.add_argument("--dry", action="store_true",
-                        help="проверить только маршруты, без вызова модели")
+    parser.add_argument(
+        "--dry",
+        action="store_true",
+        help="проверить только маршруты, без вызова модели",
+    )
     args = parser.parse_args()
     run_dry() if args.dry else run_live()
